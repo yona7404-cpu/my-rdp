@@ -17,7 +17,10 @@ jobs:
         RDP_USER: ${{ secrets.RDP_USER }}
         RDP_PASS: ${{ secrets.RDP_PASS }}
       run: |
-        Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -name "fDenyTSConnections" -Value 0
+        if ([string]::IsNullOrWhiteSpace($env:RDP_USER) -or [string]::IsNullOrWhiteSpace($env:RDP_PASS)) {
+            throw "RDP_USER or RDP_PASS secret is missing!"
+        }
+        Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
         Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
         $user = $env:RDP_USER
         $pass = ConvertTo-SecureString $env:RDP_PASS -AsPlainText -Force
@@ -36,41 +39,45 @@ jobs:
       env:
         TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
       run: |
+        if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) {
+            throw "TS_AUTHKEY secret is missing!"
+        }
         $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe"
         Invoke-WebRequest -Uri $tsUrl -OutFile "$env:TEMP\tailscale-setup.exe"
         Start-Process -FilePath "$env:TEMP\tailscale-setup.exe" -ArgumentList "/quiet" -Wait
         $tsPath = "C:\Program Files\Tailscale\tailscale.exe"
-        & $tsPath up --auth-key=$env:TS_AUTHKEY --hostname=my-cloud-rdp --unattended --accept-routes
+        & $tsPath up --auth-key=$env:TS_AUTHKEY --hostname=my-cloud-rdp --unattended --accept-routes --timeout=60s
         Start-Sleep -Seconds 5
         & $tsPath ip -4
 
     - name: 3. Install rclone & Restore Google Drive
-  shell: pwsh
-  env:
-    RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
-  run: |
-    $zipUrl = "https://downloads.rclone.org/rclone-current-windows-amd64.zip"
-    Invoke-WebRequest -Uri $zipUrl -OutFile "$env:TEMP\rclone.zip"
-    Expand-Archive -Path "$env:TEMP\rclone.zip" -DestinationPath "C:\rclone" -Force
-    $rcloneExe = (Get-ChildItem "C:\rclone" -Recurse -Filter "rclone.exe" | Select-Object -First 1).FullName
-    New-Item -ItemType Directory -Force -Path "$env:APPDATA\rclone" | Out-Null
-    $env:RCLONE_CONF | Out-File -FilePath "$env:APPDATA\rclone\rclone.conf" -Encoding utf8
-    New-Item -ItemType Directory -Force -Path "C:\Workspace" | Out-Null
-    & $rcloneExe mkdir "gdrive:rdp-backup/Workspace"
-    & $rcloneExe copy "gdrive:rdp-backup/Workspace" "C:\Workspace" --create-empty-src-dirs
-    if (Test-Path "C:\Users\Public\Desktop\MyFiles") { Remove-Item "C:\Users\Public\Desktop\MyFiles" -Force -Recurse }
-    New-Item -ItemType Junction -Path "C:\Users\Public\Desktop\MyFiles" -Target "C:\Workspace"
+      shell: pwsh
+      env:
+        RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+      run: |
+        if ([string]::IsNullOrWhiteSpace($env:RCLONE_CONF)) {
+            throw "RCLONE_CONF secret is missing!"
+        }
+        $zipUrl = "https://downloads.rclone.org/rclone-current-windows-amd64.zip"
+        Invoke-WebRequest -Uri $zipUrl -OutFile "$env:TEMP\rclone.zip"
+        Expand-Archive -Path "$env:TEMP\rclone.zip" -DestinationPath "C:\rclone" -Force
+        $rcloneExe = (Get-ChildItem "C:\rclone" -Recurse -Filter "rclone.exe" | Select-Object -First 1).FullName
+        New-Item -ItemType Directory -Force -Path "$env:APPDATA\rclone" | Out-Null
+        $env:RCLONE_CONF | Out-File -FilePath "$env:APPDATA\rclone\rclone.conf" -Encoding utf8
+        New-Item -ItemType Directory -Force -Path "C:\Workspace" | Out-Null
+        & $rcloneExe mkdir "gdrive:rdp-backup/Workspace"
+        & $rcloneExe copy "gdrive:rdp-backup/Workspace" "C:\Workspace" --create-empty-src-dirs
+        if (Test-Path "C:\Users\Public\Desktop\MyFiles") { Remove-Item "C:\Users\Public\Desktop\MyFiles" -Force -Recurse }
+        New-Item -ItemType Junction -Path "C:\Users\Public\Desktop\MyFiles" -Target "C:\Workspace"
 
     - name: 4. Print Connection Info
       shell: pwsh
-      env:
-        RDP_USER: ${{ secrets.RDP_USER }}
       run: |
         $ip = & "C:\Program Files\Tailscale\tailscale.exe" ip -4
         Write-Host "=========================================="
         Write-Host "RDP ADDRESS (Tailscale IP): $ip"
-        Write-Host "USERNAME: $env:RDP_USER"
-        Write-Host "PASSWORD: (The one you saved in RDP_PASS)"
+        Write-Host "USERNAME: (The RDP_USER you saved in Secrets)"
+        Write-Host "PASSWORD: (The RDP_PASS you saved in Secrets)"
         Write-Host "SAVE YOUR FILES IN: C:\Workspace (or Desktop\MyFiles)"
         Write-Host "=========================================="
 
@@ -92,7 +99,7 @@ jobs:
         }
         Write-Host "Final backup..."
         & $rcloneExe sync "C:\Workspace" "gdrive:rdp-backup/Workspace" --create-empty-src-dirs
-        if ($env:GH_PAT) {
+        if (-not [string]::IsNullOrWhiteSpace($env:GH_PAT)) {
             Write-Host "Triggering next RDP session..."
             $headers = @{
                 Authorization = "Bearer $env:GH_PAT"
@@ -100,6 +107,7 @@ jobs:
             }
             $body = @{ event_type = "chain-rdp" } | ConvertTo-Json
             Invoke-RestMethod -Uri "https://api.github.com/repos/${{ github.repository }}/dispatches" -Method Post -Headers $headers -Body $body -ContentType "application/json"
+        } else {
+            Write-Host "GH_PAT is missing; cannot trigger next session automatically."
         }
         Write-Host "Done. Goodbye!"
-        
