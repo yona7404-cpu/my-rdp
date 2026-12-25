@@ -45,20 +45,21 @@ jobs:
         & $tsPath ip -4
 
     - name: 3. Install rclone & Restore Google Drive
-      shell: pwsh
-      env:
-        RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
-      run: |
-        $zipUrl = "https://downloads.rclone.org/rclone-current-windows-amd64.zip"
-        Invoke-WebRequest -Uri $zipUrl -OutFile "$env:TEMP\rclone.zip"
-        Expand-Archive -Path "$env:TEMP\rclone.zip" -DestinationPath "C:\rclone" -Force
-        $rcloneExe = (Get-ChildItem "C:\rclone" -Recurse -Filter "rclone.exe" | Select-Object -First 1).FullName
-        New-Item -ItemType Directory -Force -Path "$env:APPDATA\rclone" | Out-Null
-        $env:RCLONE_CONF | Out-File -FilePath "$env:APPDATA\rclone\rclone.conf" -Encoding utf8
-        New-Item -ItemType Directory -Force -Path "C:\Workspace" | Out-Null
-        & $rcloneExe copy "gdrive:rdp-backup/Workspace" "C:\Workspace" --create-empty-src-dirs
-        if (Test-Path "C:\Users\Public\Desktop\MyFiles") { Remove-Item "C:\Users\Public\Desktop\MyFiles" -Force -Recurse }
-        New-Item -ItemType Junction -Path "C:\Users\Public\Desktop\MyFiles" -Target "C:\Workspace"
+  shell: pwsh
+  env:
+    RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+  run: |
+    $zipUrl = "https://downloads.rclone.org/rclone-current-windows-amd64.zip"
+    Invoke-WebRequest -Uri $zipUrl -OutFile "$env:TEMP\rclone.zip"
+    Expand-Archive -Path "$env:TEMP\rclone.zip" -DestinationPath "C:\rclone" -Force
+    $rcloneExe = (Get-ChildItem "C:\rclone" -Recurse -Filter "rclone.exe" | Select-Object -First 1).FullName
+    New-Item -ItemType Directory -Force -Path "$env:APPDATA\rclone" | Out-Null
+    $env:RCLONE_CONF | Out-File -FilePath "$env:APPDATA\rclone\rclone.conf" -Encoding utf8
+    New-Item -ItemType Directory -Force -Path "C:\Workspace" | Out-Null
+    & $rcloneExe mkdir "gdrive:rdp-backup/Workspace"
+    & $rcloneExe copy "gdrive:rdp-backup/Workspace" "C:\Workspace" --create-empty-src-dirs
+    if (Test-Path "C:\Users\Public\Desktop\MyFiles") { Remove-Item "C:\Users\Public\Desktop\MyFiles" -Force -Recurse }
+    New-Item -ItemType Junction -Path "C:\Users\Public\Desktop\MyFiles" -Target "C:\Workspace"
 
     - name: 4. Print Connection Info
       shell: pwsh
