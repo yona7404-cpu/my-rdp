@@ -199,19 +199,43 @@ jobs:
 
           # 3d. Replace a folder with a junction without following the old target
           function Link-Folder($target, $link) {
-            if (-not (Test-Path $target)) { New-Item -ItemType Directory -Force -Path $target | Out-Null }
-            $parent = Split-Path $link -Parent
-            if ($parent -and -not (Test-Path $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
-            if (Test-Path $link) {
-              $item = Get-Item $link -Force
-              if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                $item.Delete()
-              } else {
-                Copy-Item -Path "$link\*" -Destination $target -Recurse -Force -ErrorAction SilentlyContinue
-                & cmd /c rmdir /s /q "$link" | Out-Null
+            # Each folder is independent: one failure must not stop the rest.
+            try {
+              if (-not (Test-Path $target)) { New-Item -ItemType Directory -Force -Path $target | Out-Null }
+              $parent = Split-Path $link -Parent
+              if ($parent -and -not (Test-Path $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+
+              if (Test-Path $link) {
+                # Windows ships My Music / My Pictures / My Videos as junctions; never
+                # copy through them or replace them.
+                $linkName = Split-Path $link -Leaf
+                if (@('My Music', 'My Pictures', 'My Videos') -contains $linkName) {
+                  Write-Host "Skipping protected junction: $link"
+                  return
+                }
+
+                $item = Get-Item $link -Force
+                if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                  $item.Delete()
+                } else {
+                  foreach ($name in @('My Music', 'My Pictures', 'My Videos')) {
+                    $inner = Join-Path $link $name
+                    if (Test-Path $inner) {
+                      $innerItem = Get-Item $inner -Force -ErrorAction SilentlyContinue
+                      if ($innerItem -and ($innerItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                        try { $innerItem.Delete() } catch { & cmd /c rmdir /q "$inner" 2>$null }
+                      }
+                    }
+                  }
+                  & robocopy "$link" "$target" /E /XJ /XD 'My Music' 'My Pictures' 'My Videos' /R:1 /W:1 | Out-Null
+                  & cmd /c rmdir /s /q "$link" 2>$null | Out-Null
+                }
               }
+              New-Item -ItemType Junction -Path $link -Target $target -Force | Out-Null
+              Write-Host "Linked: $link -> $target"
+            } catch {
+              Write-Warning "Could not link $link : $($_.Exception.Message)"
             }
-            New-Item -ItemType Junction -Path $link -Target $target | Out-Null
           }
 
           # 3e. Junction the folders that should survive the session
@@ -345,27 +369,118 @@ jobs:
           RDP_USER: ${{ secrets.RDP_USER }}
         run: |
           $userProfile = "C:\Users\$env:RDP_USER"
+          $regFile = "$env:WORKSPACE_DIR\Registry\RDP_USER.reg"
+          $gitSource = "$env:WORKSPACE_DIR\DotFiles\.gitconfig"
           $rclone = (Get-ChildItem $env:RCLONE_DIR -Recurse -Filter 'rclone.exe' -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+          New-Item -ItemType Directory -Force -Path "$env:WORKSPACE_DIR\Registry" | Out-Null
 
-          # 6a. App list
           if (Get-Command winget -ErrorAction SilentlyContinue) {
-            & cmd /c "winget export -o `"$env:WORKSPACE_DIR\apps.json`" --accept-source-agreements --disable-interactivity >nul 2>&1"
+            & winget export -o "$env:WORKSPACE_DIR\apps.json" --accept-source-agreements --disable-interactivity 2>$null | Out-Null
             Write-Host "winget export exit code: $LASTEXITCODE"
           }
 
-          # 6b. .gitconfig back out
-          $gitSource = "$env:WORKSPACE_DIR\DotFiles\.gitconfig"
           if (Test-Path "$userProfile\.gitconfig") {
             Copy-Item "$userProfile\.gitconfig" $gitSource -Force -ErrorAction SilentlyContinue
           }
 
-          # 6c. User registry hive, live via SID or offline via reg load
-          $regFile = Join-Path $env:WORKSPACE_DIR 'Registry\RDP_USER.reg'
-          New-Item -ItemType Directory -Force -Path (Split-Path $regFile -Parent) | Out-Null
-          $hive = Join-Path $userProfile 'NTUSER.DAT'
-          if (Test-Path $hive) {
-            try {
-              $sid = (New-Object System.Security.Principal.NTAccount($env:RDP_USER)).Translate([System.Security.Principal.SecurityIdentifier]).Value
-              & cmd /c "reg query HKU\$sid >nul 2>&1"
-              if ($LASTEXITCODE -eq 0) {
-                & reg export "HKU\$sid" $regFile /y 2>$null |
+          # While he is logged in the hive is loaded under his SID, so export from
+          # HKU\<sid>. Loading NTUSER.DAT here would fail: the file is in use.
+          $sid = $null
+          try {
+            $sid = (New-Object System.Security.Principal.NTAccount($env:RDP_USER)).Translate([System.Security.Principal.SecurityIdentifier]).Value
+          } catch {
+            Write-Warning "Could not resolve the SID: $($_.Exception.Message)"
+          }
+          if ($sid) {
+            & reg export "HKU\$sid" $regFile /y 2>$null | Out-Null
+            Write-Host "reg export exit code: $LASTEXITCODE"
+            if ($LASTEXITCODE -ne 0) {
+              # He signed out, so the hive is not loaded and NTUSER.DAT is free.
+              $hive = "$userProfile\NTUSER.DAT"
+              if (Test-Path $hive) {
+                Write-Host 'Live hive not loaded; trying the offline hive...'
+                & reg load 'HKU\RDPUser' $hive 2>$null | Out-Null
+                if ($LASTEXITCODE -eq 0) {
+                  & reg export 'HKU\RDPUser' $regFile /y 2>$null | Out-Null
+                  [gc]::Collect(); [gc]::WaitForPendingFinalizers(); Start-Sleep -Seconds 1
+                  & reg unload 'HKU\RDPUser' 2>$null | Out-Null
+                  Write-Host "offline reg export exit code: $LASTEXITCODE"
+                }
+              }
+            }
+          }
+
+          if (Test-Path $regFile) {
+            if ((Get-Item $regFile).Length -gt 100MB) {
+              Write-Warning 'Registry export is over 100 MB; discarding it so it is not synced.'
+              Remove-Item $regFile -Force
+            } elseif ($sid) {
+              $raw = Get-Content $regFile -Raw -ErrorAction SilentlyContinue
+              if ($raw) {
+                $pattern = [regex]::Escape($sid)
+                $clean = $raw -replace $pattern, 'RDPUser'
+                Set-Content -Path $regFile -Value $clean -Encoding Unicode
+                Write-Host 'Registry saved.'
+              }
+            }
+          }
+
+          $excludes = @(
+            '--exclude', '**/Cache/**',
+            '--exclude', '**/Code Cache/**',
+            '--exclude', '**/GPUCache/**',
+            '--exclude', '**/ShaderCache/**',
+            '--exclude', '**/DawnCache/**',
+            '--exclude', '**/GrShaderCache/**',
+            '--exclude', '**/cache2/**',
+            '--exclude', '**/startupCache/**',
+            '--exclude', '**/Service Worker/CacheStorage/**',
+            '--exclude', '**/AppData/Local/Temp/**',
+            '--exclude', '**/NTUSER.DAT*',
+            '--exclude', '**/*.tmp',
+            '--exclude', '**/*.crdownload'
+          )
+
+          if ($rclone -and $env:BACKUP_OK -eq 'true') {
+            $files = (Get-ChildItem $env:WORKSPACE_DIR -Recurse -File -ErrorAction SilentlyContinue | Measure-Object).Count
+            if ($files -gt 0) {
+              & $rclone sync $env:WORKSPACE_DIR $env:BACKUP_REMOTE --create-empty-src-dirs --max-delete 500 --transfers 8 --checkers 8 --timeout 10m @excludes
+              Write-Host "Final backup exit code: $LASTEXITCODE"
+            } else {
+              Write-Warning 'Workspace is empty; skipped the final sync so Drive is not wiped.'
+            }
+          } elseif ($rclone) {
+            Write-Warning 'Skipping the final backup: this session could not reach Google Drive.'
+          }
+
+          if (Test-Path $env:TAILSCALE_EXE) {
+            & $env:TAILSCALE_EXE logout
+            Write-Host "tailscale logout exit code: $LASTEXITCODE"
+          }
+
+      - name: 7. Start the next session
+        if: always() && !cancelled()
+        shell: pwsh
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:SESSION_STARTED -ne 'true') {
+            Write-Host 'The session never started, so the next one was not requested.'
+            exit 0
+          }
+          if ([string]::IsNullOrWhiteSpace($env:GH_PAT)) {
+            Write-Warning 'GH_PAT is empty, so the next session was not started.'
+            exit 0
+          }
+          $headers = @{
+            Authorization = "Bearer $env:GH_PAT"
+            Accept = 'application/vnd.github+json'
+          }
+          $body = @{ event_type = 'chain-rdp' } | ConvertTo-Json -Depth 5
+          try {
+            Invoke-RestMethod -Uri "https://api.github.com/repos/${{ github.repository }}/dispatches" -Method Post -Headers $headers -Body $body -ContentType 'application/json'
+            Write-Host 'Started the next session.'
+          } catch {
+            Write-Warning "Could not start the next session: $($_.Exception.Message)"
+          }
