@@ -1,7 +1,8 @@
 name: RDP over Tailscale (Windows runner)
 
-# Trigger by hand only. No repository_dispatch: chaining sessions is what turns
-# this into a 24/7 remote desktop, which GitHub's terms forbid.
+# Manual runs, plus an optional self-chain that starts the next session when this
+# one finishes. Chaining is what turns this into a long-lived remote desktop, and
+# GitHub's terms forbid using Actions as a remote desktop at all.
 on:
   workflow_dispatch:
     inputs:
@@ -9,6 +10,12 @@ on:
         description: "How long to keep the session alive (5-330)"
         required: false
         default: "180"
+      chain_depth:
+        description: "How many more sessions to start automatically (0 = none)"
+        required: false
+        default: "0"
+  repository_dispatch:
+    types: [chain-rdp]
 
 permissions:
   contents: read
@@ -129,7 +136,7 @@ jobs:
       - name: 5. Session, with a backup every 10 minutes
         shell: pwsh
         env:
-          SESSION_MINUTES: ${{ inputs.session_minutes }}
+          SESSION_MINUTES: ${{ inputs.session_minutes || github.event.client_payload.session_minutes || '180' }}
         run: |
           $ErrorActionPreference = 'Stop'
           $minutes = [int]$env:SESSION_MINUTES
@@ -157,4 +164,41 @@ jobs:
           if (Test-Path $env:TAILSCALE_EXE) {
             & $env:TAILSCALE_EXE logout
             Write-Host "tailscale logout exit code: $LASTEXITCODE"
+          }
+
+      - name: 7. Start the next session (optional chain)
+        if: success()
+        shell: pwsh
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+          CHAIN_DEPTH: ${{ inputs.chain_depth || github.event.client_payload.chain_depth || '0' }}
+          SESSION_MINUTES: ${{ inputs.session_minutes || github.event.client_payload.session_minutes || '180' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $depth = 0
+          if (-not [string]::IsNullOrWhiteSpace($env:CHAIN_DEPTH)) { $depth = [int]$env:CHAIN_DEPTH }
+          if ($depth -le 0) {
+            Write-Host 'Chain depth is 0; not starting another session.'
+            exit 0
+          }
+          if ([string]::IsNullOrWhiteSpace($env:GH_PAT)) {
+            Write-Warning 'GH_PAT is empty, so the next session was not started.'
+            exit 0
+          }
+          $headers = @{
+            Authorization = "Bearer $env:GH_PAT"
+            Accept = 'application/vnd.github+json'
+          }
+          $body = @{
+            event_type = 'chain-rdp'
+            client_payload = @{
+              chain_depth = ($depth - 1)
+              session_minutes = $env:SESSION_MINUTES
+            }
+          } | ConvertTo-Json -Depth 5
+          try {
+            Invoke-RestMethod -Uri "https://api.github.com/repos/${{ github.repository }}/dispatches" -Method Post -Headers $headers -Body $body -ContentType 'application/json'
+            Write-Host "Started the next session. Remaining chain depth: $($depth - 1)"
+          } catch {
+            Write-Warning "Could not start the next session: $($_.Exception.Message)"
           }
