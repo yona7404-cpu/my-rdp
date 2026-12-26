@@ -21,6 +21,9 @@ env:
   WORKSPACE_DIR: 'C:\Workspace'
   BACKUP_REMOTE: 'gdrive:rdp-backup/Workspace'
   SESSION_MINUTES: '330'
+  # Fixed name so the MagicDNS address is the same every session. Pair it with an
+  # ephemeral auth key so dead nodes clean themselves up.
+  RDP_HOSTNAME: 'rdp'
 
 jobs:
   rdp:
@@ -104,7 +107,7 @@ jobs:
           if ($sig.Status -ne 'Valid') { throw "Tailscale installer signature is $($sig.Status); refusing to run it." }
           Start-Process -FilePath $installer -ArgumentList '/quiet' -Wait
           if (-not (Test-Path $env:TAILSCALE_EXE)) { throw "Tailscale did not install at $env:TAILSCALE_EXE" }
-          & $env:TAILSCALE_EXE up "--auth-key=$env:TS_AUTHKEY" "--hostname=rdp-$env:GITHUB_RUN_ID" '--unattended' '--timeout=120s'
+          & $env:TAILSCALE_EXE up "--auth-key=$env:TS_AUTHKEY" "--hostname=$env:RDP_HOSTNAME" '--unattended' '--timeout=120s'
           if ($LASTEXITCODE -ne 0) { throw "tailscale up failed with exit code $LASTEXITCODE (check TS_AUTHKEY: expired, revoked, or single-use and already spent)." }
           $ip = $null
           for ($i = 0; $i -lt 12 -and -not $ip; $i++) {
@@ -114,6 +117,19 @@ jobs:
           if (-not $ip) { throw 'Tailscale did not assign an IPv4 address.' }
           "TAILSCALE_IP=$ip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Host "Tailscale IP: $ip"
+
+          # The address he should actually type: it stays the same even when the IP changes.
+          try {
+            $status = & $env:TAILSCALE_EXE status --json | ConvertFrom-Json
+            $dns = $status.Self.DNSName
+            if ($dns) {
+              $dns = $dns.TrimEnd('.')
+              "TAILSCALE_DNS=$dns" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              Write-Host "Tailscale name: $dns"
+            }
+          } catch {
+            Write-Warning "Could not read the MagicDNS name: $($_.Exception.Message)"
+          }
 
       - name: 3. Restore workspace and persist the user profile
         # Never fatal: a broken Drive or a profile that refuses to initialise must
@@ -291,7 +307,8 @@ jobs:
           $backup  = if ($env:BACKUP_OK  -eq 'true') { 'on' }  else { 'BROKEN - nothing is being saved to Drive' }
           $profile = if ($env:PROFILE_OK -eq 'true') { 'persisted' } else { 'NOT persisted - this session starts empty' }
           Write-Host '=========================================='
-          Write-Host "RDP ADDRESS: $env:TAILSCALE_IP  (port 3389)"
+          if ($env:TAILSCALE_DNS) { Write-Host "RDP ADDRESS: $env:TAILSCALE_DNS  (use this every time)" }
+          Write-Host "RDP IP:      $env:TAILSCALE_IP  (changes each session)"
           Write-Host 'USERNAME: type it as  .\RDP_USER  so Windows picks the local account'
           Write-Host 'PASSWORD: the RDP_PASS secret'
           Write-Host "BACKUP:  $backup"
@@ -301,7 +318,8 @@ jobs:
           @(
             '## RDP session'
             ''
-            "- Address: ``$env:TAILSCALE_IP`:3389``"
+            "- Address: ``$env:TAILSCALE_DNS``  (stable across sessions)"
+            "- Current IP: ``$env:TAILSCALE_IP``"
             '- Username: type it as `.<RDP_USER>`'
             "- Backups: $backup"
             "- Profile: $profile"
@@ -352,7 +370,7 @@ jobs:
             if ($env:BACKUP_OK -eq 'true' -and $rclone) {
               $files = (Get-ChildItem $env:WORKSPACE_DIR -Recurse -File -ErrorAction SilentlyContinue | Measure-Object).Count
               if ($files -eq 0) {
-                Write-Warning 'Workspace looks empty; skipping this sync so Drive is not wiped.'
+              Write-Warning 'Workspace looks empty; skipping this sync so Drive is not wiped.'
               } else {
                 & $rclone sync $env:WORKSPACE_DIR $env:BACKUP_REMOTE --create-empty-src-dirs --max-delete 500 --transfers 8 --checkers 8 --timeout 10m --stats-one-line @excludes
                 if ($LASTEXITCODE -ne 0) { Write-Warning "Backup exited $LASTEXITCODE; retrying on the next cycle." }
