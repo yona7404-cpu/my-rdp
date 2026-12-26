@@ -46,7 +46,7 @@ jobs:
         Invoke-WebRequest -Uri $tsUrl -OutFile "$env:TEMP\tailscale-setup.exe"
         Start-Process -FilePath "$env:TEMP\tailscale-setup.exe" -ArgumentList "/quiet" -Wait
         $tsPath = "C:\Program Files\Tailscale\tailscale.exe"
-        & $tsPath up --auth-key=$env:TS_AUTHKEY --hostname=my-cloud-rdp --unattended --accept-routes --timeout=60s
+        & $tsPath up --authkey=$env:TS_AUTHKEY --hostname=my-cloud-rdp --unattended --accept-routes --timeout=60s
         Start-Sleep -Seconds 5
         & $tsPath ip -4
 
