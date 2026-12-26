@@ -1,105 +1,69 @@
-# Secure RDP Access to GitHub Actions Runners via Tailscale
+# RDP over Tailscale on a GitHub Actions runner
 
-# ⚠️ Caution ⚠️
-## Don't use your main github account 
+A Windows runner that you can reach over RDP through a private Tailscale
+network. Read the warning first.
 
-This repository contains a GitHub Actions workflow that provides secure, on-demand Remote Desktop Protocol (RDP) access to a GitHub-hosted Windows runner.
+## Warning: this use of GitHub Actions breaks GitHub's terms
 
-Instead of exposing the RDP port to the public internet, this workflow uses [Tailscale](https://tailscale.com/) to create a secure, private overlay network. This allows you to connect directly to the runner from your local machine as if it were on the same local network, without complex firewall configurations or the security risks of a public IP.
+GitHub's Terms for Additional Products and Features say that Actions
+"should not be used for ... Use as a remote desktop or to provision remote
+desktop services headless or otherwise", and that misuse "may result in ...
+disabling of repositories created to run Actions in a way that violates these
+Terms, or in some cases, suspension or termination of your GitHub account."
 
-## Features
+So this repository is not a free Windows machine. A 6-hour session is a
+demo, not a service. If you need a Windows box you keep, rent a Windows VPS or
+use a cloud free trial (Azure for Students, AWS free tier, Google Cloud
+trial).
 
-  - **Secure by Default**: RDP access is restricted to your private Tailscale network (Tailnet), never exposed to the public internet.
-  - **On-Demand Access**: Trigger the workflow manually whenever you need interactive access.
-  - **Dynamic User Creation**: Automatically creates a dedicated RDP user with credentials you provide via GitHub Secrets.
-  - **Robust Configuration**: The workflow includes checks for credentials, sets up firewall rules, and verifies connectivity.
-  - **Long-Running Sessions**: The job is configured with a long timeout and a final step that keeps the runner alive so you can stay connected.
+## What the workflow does
 
------
+1. Checks that the four secrets exist.
+2. Turns on Remote Desktop, creates the local user from `RDP_USER` /
+   `RDP_PASS`, puts it in `Remote Desktop Users` and `Administrators`,
+   restarts the Terminal Services service and confirms 3389 is listening.
+3. Installs Tailscale and joins your tailnet with `TS_AUTHKEY`. The node is
+   named `rdp-<run id>`, so sessions never collide.
+4. Installs rclone, writes `RCLONE_CONF`, and restores
+   `gdrive:rdp-backup/Workspace` into `C:\Workspace`, which also appears on
+   the Public desktop as `MyFiles`.
+5. Prints the Tailscale IP. No credentials are ever printed.
+6. Keeps the job alive for `session_minutes` (default 180, max 330) and copies
+   `C:\Workspace` back to Google Drive every 10 minutes.
+7. Always runs a final backup and `tailscale logout`, even if a step failed.
 
-## Prerequisites
+## Secrets
 
-Before you can use this workflow, you need the following:
+Set these under Settings > Secrets and variables > Actions:
 
-1.  A **GitHub Repository** where you will add this workflow file.
-2.  A **Tailscale Account**. You can sign up for a free personal account at [tailscale.com](https://tailscale.com/).
-3.  The **Tailscale Client** installed and running on your local machine (the one you'll be connecting *from*).
+| Secret | What it is |
+| --- | --- |
+| `RDP_USER` | Local Windows username to create, e.g. `yuki` |
+| `RDP_PASS` | Its password. 12+ characters, upper, lower, digit, symbol |
+| `TS_AUTHKEY` | Tailscale auth key. Make it **reusable** and **ephemeral** |
+| `RCLONE_CONF` | The whole text of an `rclone.conf` that defines a remote named `gdrive` |
 
------
+Use an ephemeral auth key: the device is then removed from the tailnet when the
+session ends, instead of piling up dead `rdp-...` nodes.
 
-## Setup Instructions
+The rclone remote must be named `gdrive`, because the backup target is
+`gdrive:rdp-backup/Workspace`. Build the config with
+`rclone config` on your own PC, then paste the file contents into the secret.
 
-Follow these steps to configure the workflow in your repository.
+## Running it
 
-### Step 1: Fork This Repository by clicking [here](https://github.com/HARAJIT05/rdp/fork)
+1. Actions > RDP over Tailscale (Windows runner) > Run workflow.
+2. Set `session_minutes`, then start it. The job can sit queued for a while;
+   the session clock starts when the job starts, not when you click.
+3. Open the run log, step 4, and copy the Tailscale IP.
+4. Connect with Remote Desktop to that IP as `RDP_USER`.
+5. When you are done, cancel the run. Do not leave it running to the timeout.
 
-### Step 2: Generate a Tailscale Auth Key
+## Limits
 
-An auth key allows the GitHub runner to join your private Tailnet without needing to log in interactively.
-
-1.  Go to your Tailscale Admin Console: [https://login.tailscale.com/admin/settings/keys](https://login.tailscale.com/admin/settings/keys)
-2.  Click **Generate auth key...**.
-3.  Click **Generate key and check on the reusable toggle**.
-4.  **Copy the key immediately**. You will not be able to see it again. It will look like `tskey-auth-k...`.
-
-### Step 3: Configure GitHub Secrets
-
-You must store sensitive information like passwords and auth keys as encrypted secrets in your repository.
-
-1.  In your GitHub repository, go to **Settings** \> **Secrets and variables** \> **Actions**.
-
-2.  Click **New repository secret** for each of the following secrets:
-
-      * `TAILSCALE_AUTH_KEY`: Paste the Tailscale auth key you generated in the previous step.
-      * `RDP_USERNAME`: Choose a username for the RDP account (e.g., `admin`, `dev`, `runner`).
-      * `RDP_PASSWORD`: Create a **strong password** for the RDP account. Windows runners have password complexity requirements, so use a password with at least 8 characters, including uppercase letters, lowercase letters, and numbers.
-
------
-
-## How to Use
-
-### Step 1: Run the Workflow
-
-Because this workflow is triggered by `workflow_dispatch`, you must start it manually.
-
-1.  Go to the **Actions** tab in your GitHub repository.
-2.  In the left sidebar, click on the **RDP** workflow.
-3.  You will see a message: "This workflow has a `workflow_dispatch` event trigger." Click the **Run workflow** button.
-4.  Keep the default branch selected and click the green **Run workflow** button again.
-
-### Step 2: Get Connection Details
-
-1.  Click on the newly started workflow run. You will see the `secure-rdp` job running.
-
-2.  Click on the `secure-rdp` job to view the live logs.
-
-3.  Wait for the job to run through the setup steps. The final step, **Maintain Connection**, will print the necessary credentials.
-
-4.  Look for the following output in the logs:
-
-    ```
-    === RDP ACCESS ===
-    Address: 100.XX.XX.XX
-    ==================
-    ```
-
-      * **Address**: This is the Tailscale IP address of the GitHub runner.
-      * **Username**: The username you set in the `RDP_USERNAME` secret.
-      * **Password**: The password you set in the `RDP_PASSWORD` secret (it will be masked as `***` in the logs for security, but the workflow uses the real value).
-
-### Step 3: Connect via RDP
-
-1.  Ensure the **Tailscale client is running** and you are logged in on your local machine.
-2.  Open your preferred RDP client (e.g., "Remote Desktop Connection" on Windows or "Microsoft Remote Desktop" on macOS).
-3.  In the "Computer" or "PC name" field, enter the **Tailscale IP Address** from the logs.
-4.  When prompted, enter the **Username** and **Password** you configured in the GitHub secrets.
-5.  Connect\! You should now have a full desktop session on the GitHub Actions runner.
-
-### Step 4: Terminate the Session
-
-The runner will stay online for up to 6 hours (the `timeout-minutes` value). When you are finished with your session:
-
-  - Go back to the GitHub Actions workflow run page and click **Cancel workflow**. This is important as it stops the runner and prevents you from using up your free Actions minutes.
-
------
-### Feel free to star this repository ⭐
+- 6 hours is the hard maximum for one job on a GitHub-hosted runner; this file
+  uses 350 minutes so the cleanup step still gets to run.
+- Everything outside `C:\Workspace` is gone when the job ends. Nothing
+  persists on the machine itself.
+- There is one session at a time (`concurrency`), and the queue is shared with
+  everyone else on GitHub.
